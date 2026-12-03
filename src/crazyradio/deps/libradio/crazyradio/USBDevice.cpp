@@ -157,9 +157,10 @@ void USBDevice::sendVendorSetup(
         index,
         (unsigned char*)data,
         length,
-        /*timeout*/ 1000);    
-    
-    if (status != LIBUSB_SUCCESS) {
+        /*timeout*/ 1000);
+
+    // libusb returns the number of bytes transferred on success
+    if (status < 0) {
         throw std::runtime_error(libusb_error_name(status));
     }
 }
