@@ -117,6 +117,15 @@ private:
 
     void ackToCrtpPacket(const InlineAck * ack, libcrtp::CrtpPacket * packet);
 
+    // Firmware < 5.3 has no inline mode 2; sendPacketInline then emulates it with
+    // per-packet vendor setups (slower, no RSSI). Flash >= 5.3 for swarm throughput.
+    bool m_legacy = false;
+    bool m_dsLegacy = false; // old DynamicSwarms firmware: START_STOP + address-prefixed packets
+    int m_legacyChannel = -1;
+    int m_legacyDatarate = -1;
+    int m_legacyAck = -1;
+    uint64_t m_legacyAddress = ~0ULL;
+
     RadioLogger m_radioLogger;
     uint64_t m_transferIndex{0};
     mutable std::mutex m_stateMutex;

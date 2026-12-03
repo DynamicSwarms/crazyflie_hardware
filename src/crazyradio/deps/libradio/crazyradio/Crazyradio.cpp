@@ -34,6 +34,7 @@ enum
     SET_CONT_CARRIER    = 0x20,
     SCANN_CHANNELS      = 0x21,
     SET_INLINE_MODE     = 0x23,
+    DS_START_STOP       = 0x23, // same request number in the old DynamicSwarms firmware
     LAUNCH_BOOTLOADER   = 0xFF,
 };
 
@@ -55,27 +56,49 @@ Crazyradio::Crazyradio(bool logToFile, bool logToSocket, uint8_t channel,
         throw std::runtime_error("No available Crazyradio device found.");
     }
     
-    setContCarrier(false);
-    setPower(Power_0DBM);
-    setArc(1); // libcrtp handles retries, however most transmission errors are fixed by the first retry -> avoid to many backoffs
-    setArdBytes(32);
-    
+    auto applySettings = [this] {
+        setContCarrier(false);
+        setPower(Power_0DBM);
+        setArc(1); // libcrtp handles retries, however most transmission errors are fixed by the first retry -> avoid to many backoffs
+        setArdBytes(32);
+    };
+    applySettings();
+
     const auto version = this->version();
-    const bool is_supported_crazyradio2 =
-        (version.first > 5 || (version.first == 5 && version.second >= 3)) && // Crazyradio 2.0 with inline mode 2 firmware
-        version.first != 0x99; // but not a Crazyradio PA
-    if (!is_supported_crazyradio2) {
-        throw std::runtime_error("Unsupported Crazyradio version: " + std::to_string(version.first) + "." + std::to_string(version.second) 
-        + "Inline mode with RSSI requires Crazyradio 2.0 firmware >= 5.3.");
+    if (version.first == 0x99) {
+        throw std::runtime_error("Crazyradio PA is not supported.");
+    }
+    // Inline mode 2 with RSSI needs Crazyradio 2.0 firmware >= 5.3
+    m_legacy = version.first < 5 || (version.first == 5 && version.second < 3);
+
+    if (m_legacy && version.first < 5) {
+        // Old DynamicSwarms firmware (crazyradio2-firmware, archive/pre-official-sync) accepts
+        // request 0x23 as START_STOP and drops every packet until started. Official pre-5.0
+        // firmware stalls on 0x23. Not probed on 5.x, where 0x23 is SET_INLINE_MODE.
+        try {
+            sendVendorSetup(DS_START_STOP, 1, 0, NULL, 0);
+            m_dsLegacy = true;
+            applySettings(); // START re-initialises the radio
+        } catch (const std::runtime_error &) {}
     }
 
-    setInlineMode(2);
-
-    std::cerr << "Crazyradio USB initialized with RSSI Inline Mode 2 enabled." << std::endl;
+    if (m_dsLegacy) {
+        std::cerr << "Crazyradio with old DynamicSwarms firmware (reports " << version.first << "."
+                  << version.second << "): address-prefixed legacy mode (no RSSI, lower throughput)." << std::endl;
+    } else if (m_legacy) {
+        std::cerr << "Crazyradio firmware " << version.first << "." << version.second
+                  << " < 5.3: legacy mode (no inline mode, no RSSI, lower throughput)." << std::endl;
+    } else {
+        setInlineMode(2);
+        std::cerr << "Crazyradio USB initialized with RSSI Inline Mode 2 enabled." << std::endl;
+    }
 }
 
 Crazyradio::~Crazyradio()
 {   
+    if (m_dsLegacy) {
+        try { sendVendorSetup(DS_START_STOP, 0, 0, NULL, 0); } catch (const std::runtime_error &) {}
+    }
     std::cerr << "Crazyradio USB stopped." << std::endl;
 }
 
@@ -278,6 +301,67 @@ void Crazyradio::sendPacketInline(
 )
 {
     if (length > 32) throw std::runtime_error("Radio payload exceeds 32 bytes");
+
+    if (m_legacy) {
+        // Only reconfigure what changed since the last packet.
+        if (channel != m_legacyChannel) {
+            sendVendorSetup(SET_RADIO_CHANNEL, channel, 0, NULL, 0);
+            m_legacyChannel = channel;
+        }
+        if (datarate != m_legacyDatarate) {
+            sendVendorSetup(SET_DATA_RATE, datarate, 0, NULL, 0);
+            m_legacyDatarate = datarate;
+        }
+        // Old DynamicSwarms firmware takes the address in front of every packet and enables
+        // ACK (and the USB reply) only for addresses starting with 0xE7.
+        uint8_t prefixed[5 + 32];
+        if (m_dsLegacy) {
+            for (int i = 0; i < 5; i++) prefixed[i] = static_cast<uint8_t>(address >> (8 * (4 - i)));
+            memcpy(&prefixed[5], data, length);
+            data = prefixed;
+            length += 5;
+            ackEnabled = prefixed[0] == 0xE7;
+        } else if (address != m_legacyAddress) {
+            const uint8_t a[5] = {
+                static_cast<uint8_t>(address >> 32), static_cast<uint8_t>(address >> 24),
+                static_cast<uint8_t>(address >> 16), static_cast<uint8_t>(address >> 8),
+                static_cast<uint8_t>(address)};
+            sendVendorSetup(SET_RADIO_ADDRESS, 0, 0, a, sizeof(a));
+            m_legacyAddress = address;
+        }
+        if (!m_dsLegacy && ackEnabled != m_legacyAck) {
+            sendVendorSetup(ACK_ENABLE, ackEnabled, 0, NULL, 0);
+            m_legacyAck = ackEnabled;
+        }
+
+        result = InlineAck{};
+        if (!m_handle) throw std::runtime_error("No valid device handle!");
+        int transferred = 0;
+        int status = libusb_bulk_transfer(m_handle, (0x01 | LIBUSB_ENDPOINT_OUT),
+            const_cast<uint8_t*>(data), length, &transferred, /*timeout*/ 100);
+        if (status != LIBUSB_SUCCESS) throw std::runtime_error(libusb_error_name(status));
+
+        // Like cflib's send_packet_no_ack: no-ack packets get no USB reply.
+        if (!ackEnabled) return;
+
+        // Legacy reply: status byte (bit0 ack, bit1 power detector, bits 4-7 retries), then payload.
+        uint8_t reply[64]{};
+        transferred = 0;
+        status = libusb_bulk_transfer(m_handle, (0x81 | LIBUSB_ENDPOINT_IN),
+            reply, sizeof(reply), &transferred, /*timeout*/ 100);
+        if (status != LIBUSB_SUCCESS)
+            throw std::runtime_error("USB readback failed: " + std::string(libusb_error_name(status)));
+
+        result.received_length = transferred;
+        result.usb_reply_malformed = transferred < 1 || transferred > 33;
+        if (result.usb_reply_malformed) return;
+        result.ack = reply[0] & 0x01;
+        result.weak_signal = reply[0] & 0x02;
+        result.retry = reply[0] >> 4;
+        result.data_length = static_cast<uint8_t>(transferred - 1);
+        std::copy_n(reply + 1, result.data_length, result.data);
+        return;
+    }
 
     uint8_t inlineData[40];
     inlineData[0] = 8 + length;
